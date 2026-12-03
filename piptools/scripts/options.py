@@ -116,6 +116,31 @@ approved_wheels = click.option(
     ),
 )
 
+profile = click.option(
+    "--profile",
+    "profile_name",
+    default=None,
+    help=(
+        "Synchronize only the packages claimed by profile NAME, so several "
+        "applications can share one virtual environment. Must be used "
+        "together with --profile-state; only --dry-run, --no-index and "
+        "--find-links may be combined with this mode."
+    ),
+)
+
+profile_state = click.option(
+    "--profile-state",
+    "profile_state_file",
+    type=click.Path(file_okay=True, dir_okay=False, path_type=str),
+    default=None,
+    help=(
+        "Path to the JSON ledger recording which profile claims which "
+        "packages. Created on the first successful sync and only valid "
+        "for the current virtual environment. Must be used together "
+        "with --profile."
+    ),
+)
+
 index_url = click.option(
     "-i",
     "--index-url",

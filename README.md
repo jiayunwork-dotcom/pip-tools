@@ -611,6 +611,36 @@ the environment. Omitting `--approved-wheels` keeps the original behavior.
 See [Approved-wheels mode](docs/approved-wheels.md) for the full format,
 restrictions and workflow.
 
+### Sharing one environment between several applications (`--profile`)
+
+When several applications live in the same virtual environment but each
+keeps its own lock file, classic `pip-sync` would uninstall the other
+applications' packages. Profile mode records per-application claims in a
+shared ledger instead:
+
+<!-- pyml disable-num-lines 3 commands-show-output -->
+```console
+$ pip-sync --profile web    --profile-state shared.json web.lock
+$ pip-sync --profile worker --profile-state shared.json worker.lock
+```
+
+`LOCK` is a complete `name==version` manifest for one application (blank
+lines and `#` comments allowed; an empty file withdraws all of the
+profile's claims). Each sync replaces only the named profile's claims:
+packages still claimed by other profiles are never uninstalled,
+pre-existing unmanaged packages with a matching version are borrowed and
+always kept, and withdrawing the last claim uninstalls a package only
+when a managed sync installed it. The ledger file is created on the
+first successful sync and is only valid for the current virtual
+environment. Only `--dry-run`, `--no-index` and `--find-links` may be
+combined with `--profile`; any other option exits with status `2`.
+Interrupted syncs are journaled and completed or rolled back by the next
+run, and concurrent syncs of the same ledger are serialized. Omitting
+`--profile`/`--profile-state` keeps the original behavior.
+
+See [Profile mode](docs/profile-sync.md) for the full sharing rules and
+safety guarantees.
+
 ### Should I commit `requirements.in` and `requirements.txt` to source control?
 
 Generally, yes. If you want a reproducible environment installation available

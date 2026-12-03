@@ -10,6 +10,7 @@ import typing as _t
 from pathlib import Path
 
 import click
+from click.core import ParameterSource
 from pip._internal.commands import create_command
 from pip._internal.commands.install import InstallCommand
 from pip._internal.index.package_finder import PackageFinder
@@ -17,8 +18,9 @@ from pip._internal.metadata import get_environment
 from pip._internal.req import InstallRequirement
 
 from .. import approved as approved_mode
+from .. import profiles as profile_mode
 from .. import sync
-from .._compat import Distribution, parse_requirements
+from .._compat import Distribution, canonicalize_name, parse_requirements
 from .._internal import _pip_api
 from ..exceptions import PipToolsError
 from ..logging import log
@@ -33,6 +35,24 @@ from ._deprecations import filter_deprecated_pip_args
 
 DEFAULT_REQUIREMENTS_FILE = "requirements.txt"
 
+# Options that may not be combined with --profile/--profile-state mode.
+# Only --dry-run, --no-index and --find-links are allowed there.
+_PROFILE_MODE_FORBIDDEN_OPTIONS = (
+    "ask",
+    "force",
+    "approved_wheels",
+    "index_url",
+    "extra_index_url",
+    "trusted_host",
+    "python_executable",
+    "user_only",
+    "cert",
+    "client_cert",
+    "pip_args_str",
+    "verbose",
+    "quiet",
+)
+
 
 @click.command(
     name="pip-sync", context_settings={"help_option_names": options.help_option_names}
@@ -43,6 +63,8 @@ DEFAULT_REQUIREMENTS_FILE = "requirements.txt"
 @options.force
 @options.find_links
 @options.approved_wheels
+@options.profile
+@options.profile_state
 @options.index_url
 @options.extra_index_url
 @options.trusted_host
@@ -77,9 +99,23 @@ def cli(
     config: Path | None,
     no_config: bool,
     approved_wheels: str | None,
+    profile_name: str | None,
+    profile_state_file: str | None,
 ) -> None:
     """Synchronize virtual environment with requirements.txt."""
     log.verbosity = verbose - quiet
+
+    if profile_name is not None or profile_state_file is not None:
+        sys.exit(
+            _sync_profile_mode(
+                profile_name=profile_name,
+                profile_state_file=profile_state_file,
+                src_files=src_files,
+                dry_run=dry_run,
+                no_index=no_index,
+                find_links=find_links,
+            )
+        )
 
     if not src_files:
         if os.path.exists(DEFAULT_REQUIREMENTS_FILE):
@@ -403,3 +439,84 @@ def _sync_approved_wheels(
     finally:
         if staging_directory is not None:
             shutil.rmtree(staging_directory, ignore_errors=True)
+
+
+def _profile_forbidden_options() -> list[str]:
+    """Return the options passed on the command line that profile mode rejects."""
+    ctx = click.get_current_context()
+    params = {param.name: param for param in ctx.command.params}
+    forbidden = []
+    for name in _PROFILE_MODE_FORBIDDEN_OPTIONS:
+        if ctx.get_parameter_source(name) != ParameterSource.COMMANDLINE:
+            continue
+        param = params.get(name)
+        if isinstance(param, click.Option) and param.opts:
+            forbidden.append(param.opts[-1])
+        else:
+            forbidden.append("--" + name.replace("_", "-"))
+    return forbidden
+
+
+def _sync_profile_mode(
+    *,
+    profile_name: str | None,
+    profile_state_file: str | None,
+    src_files: tuple[str, ...],
+    dry_run: bool,
+    no_index: bool,
+    find_links: tuple[str, ...],
+) -> int:
+    """
+    Synchronize one profile's packages in a shared virtual environment.
+
+    Every contract violation (unpaired or empty options, disallowed
+    options, an invalid lock manifest, a corrupt or foreign ledger, or a
+    version conflict) exits with code 2 before pip is called.
+    """
+    try:
+        if profile_name is None or profile_state_file is None:
+            raise profile_mode.ProfileError(
+                "--profile and --profile-state must be used together."
+            )
+        if not profile_name.strip():
+            raise profile_mode.ProfileError("--profile NAME must not be empty.")
+        forbidden = _profile_forbidden_options()
+        if forbidden:
+            raise profile_mode.ProfileError(
+                "pip-sync with --profile only allows --dry-run, --no-index "
+                "and --find-links; not allowed: " + ", ".join(forbidden)
+            )
+        if len(src_files) != 1:
+            raise profile_mode.ProfileError(
+                "pip-sync with --profile expects exactly one LOCK file " "argument."
+            )
+
+        manifest = profile_mode.parse_profile_lock(src_files[0])
+
+        install_flags: list[str] = []
+        if no_index:
+            install_flags.append("--no-index")
+        for link in find_links:
+            install_flags.extend(["--find-links", link])
+
+        def _installed() -> dict[str, str]:
+            return {
+                canonicalize_name(dist.key): dist.version
+                for dist in _get_installed_distributions(
+                    user_only=False,
+                    local_only=True,
+                    paths=None,
+                )
+            }
+
+        return profile_mode.sync_profile(
+            profile=profile_name,
+            state_path=profile_state_file,
+            manifest=manifest,
+            get_installed=_installed,
+            install_flags=install_flags,
+            dry_run=dry_run,
+        )
+    except profile_mode.ProfileError as exc:
+        log.error(str(exc))
+        return 2

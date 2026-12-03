@@ -12,6 +12,7 @@
 
 cli/index
 approved-wheels
+profile-sync
 contributing
 changelog
 ```
