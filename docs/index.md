@@ -11,6 +11,7 @@
 :caption: Contents
 
 cli/index
+approved-wheels
 contributing
 changelog
 ```

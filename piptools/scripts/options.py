@@ -95,6 +95,27 @@ find_links = click.option(
     help="Look for archives in this directory or on this HTML page; may be used more than once",
 )
 
+approved_wheels = click.option(
+    "--approved-wheels",
+    type=click.Path(
+        exists=True,
+        file_okay=True,
+        dir_okay=False,
+        readable=True,
+        path_type=str,
+    ),
+    default=None,
+    help=(
+        "Path to a UTF-8 file of SHA-256 digests (one per non-blank line, "
+        "each exactly 64 lowercase hexadecimal characters) naming the only "
+        "wheel artifacts that are approved. When this option is set, "
+        "--find-links DIR is the sole source, only wheels compatible with "
+        "the current interpreter are used, and the lock records exactly one "
+        "--hash=sha256:<digest> per selected wheel. Omitting this option "
+        "keeps the normal pip-tools behavior."
+    ),
+)
+
 index_url = click.option(
     "-i",
     "--index-url",

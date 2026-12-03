@@ -5,6 +5,7 @@ import os
 import shlex
 import shutil
 import sys
+import tempfile
 import typing as _t
 from pathlib import Path
 
@@ -13,7 +14,9 @@ from pip._internal.commands import create_command
 from pip._internal.commands.install import InstallCommand
 from pip._internal.index.package_finder import PackageFinder
 from pip._internal.metadata import get_environment
+from pip._internal.req import InstallRequirement
 
+from .. import approved as approved_mode
 from .. import sync
 from .._compat import Distribution, parse_requirements
 from .._internal import _pip_api
@@ -39,6 +42,7 @@ DEFAULT_REQUIREMENTS_FILE = "requirements.txt"
 @options.dry_run
 @options.force
 @options.find_links
+@options.approved_wheels
 @options.index_url
 @options.extra_index_url
 @options.trusted_host
@@ -72,6 +76,7 @@ def cli(
     pip_args_str: str | None,
     config: Path | None,
     no_config: bool,
+    approved_wheels: str | None,
 ) -> None:
     """Synchronize virtual environment with requirements.txt."""
     log.verbosity = verbose - quiet
@@ -98,6 +103,23 @@ def cli(
 
     if config:
         log.debug(f"Using pip-tools configuration defaults found in '{config !s}'.")
+
+    if approved_wheels is not None:
+        sys.exit(
+            _sync_approved_wheels(
+                approved_wheels_file=approved_wheels,
+                find_links=find_links,
+                src_files=src_files,
+                dry_run=dry_run,
+                ask=ask,
+                force=force,
+                user_only=user_only,
+                python_executable=python_executable,
+                index_url=index_url,
+                extra_index_url=extra_index_url,
+                pip_args_str=pip_args_str,
+            )
+        )
 
     if python_executable:
         _validate_python_executable(python_executable)
@@ -256,3 +278,128 @@ def _get_installed_distributions(
         skip=[],
     )
     return [Distribution.from_pip_distribution(dist) for dist in dists]
+
+
+def _sync_approved_wheels(
+    *,
+    approved_wheels_file: str,
+    find_links: tuple[str, ...],
+    src_files: tuple[str, ...],
+    dry_run: bool,
+    ask: bool,
+    force: bool,
+    user_only: bool,
+    python_executable: str | None,
+    index_url: str | None,
+    extra_index_url: tuple[str, ...],
+    pip_args_str: str | None,
+) -> int:
+    """
+    Verify the whole approved lock and synchronize the environment.
+
+    Every check (manifest, lock shape, artifact identity, dependency closure
+    and compatibility) happens before any uninstall/install action.  The
+    verified wheels are copied into a private staging directory and
+    re-hashed there, so pip receives exactly the bytes that were approved
+    and verified even if the original --find-links directory changes later.
+    """
+    staging_directory: Path | None = None
+    try:
+        if python_executable is not None:
+            raise approved_mode.ApprovedModeError(
+                "--python-executable is not allowed with --approved-wheels: "
+                "wheels are checked for the current interpreter and synced "
+                "into the current environment."
+            )
+        if index_url is not None:
+            raise approved_mode.ApprovedModeError(
+                "--index-url is not allowed with --approved-wheels: the "
+                "--find-links DIR is the only artifact source."
+            )
+        if extra_index_url:
+            raise approved_mode.ApprovedModeError(
+                "--extra-index-url is not allowed with --approved-wheels: the "
+                "--find-links DIR is the only artifact source."
+            )
+        forbidden_args = approved_mode.find_forbidden_pip_args(pip_args_str)
+        if forbidden_args:
+            raise approved_mode.ApprovedModeError(
+                "Source-selection arguments passed via --pip-args are not allowed "
+                "with --approved-wheels: " + ", ".join(forbidden_args)
+            )
+
+        directories = approved_mode.validate_find_links(find_links)
+        if len(src_files) != 1:
+            raise approved_mode.ApprovedModeError(
+                "pip-sync with --approved-wheels expects exactly one lock file "
+                "argument."
+            )
+
+        approved_digests = approved_mode.load_approved_digests(approved_wheels_file)
+        entries = approved_mode.parse_approved_lock(src_files[0])
+        catalog = approved_mode.scan_approved_wheels(directories, approved_digests)
+        selected = approved_mode.match_lock_entries(entries, catalog)
+        approved_mode.verify_dependency_closure(entries, selected)
+
+        # Build InstallRequirements carrying the exact approved digest so the
+        # standard sync path emits one --hash per package for pip.
+        requirements: list[InstallRequirement] = []
+        for entry in entries:
+            ireq = _pip_api.create_install_requirement_from_line(
+                f"{entry.name}=={entry.version}"
+            )
+            ireq.hash_options = {approved_mode.APPROVED_HASH_ALGORITHM: [entry.digest]}
+            requirements.append(ireq)
+
+        try:
+            merged_requirements = sync.merge(
+                requirements,
+                ignore_conflicts=force,
+            )
+        except PipToolsError as exc:
+            raise approved_mode.ApprovedModeError(str(exc)) from exc
+
+        installed_dists = _get_installed_distributions(
+            user_only=user_only,
+            local_only=True,
+            paths=None,
+        )
+        _, to_uninstall = sync.diff(merged_requirements, installed_dists)
+
+        # Approved mode reinstalls every locked wheel from the verified bytes,
+        # even when the same version is already installed.
+        to_install = set(merged_requirements)
+
+        staging_directory = Path(tempfile.mkdtemp(prefix="piptools-approved-wheels-"))
+        approved_mode.stage_wheels(selected, staging_directory)
+
+        install_flags = [
+            "--no-index",
+            "--find-links",
+            str(staging_directory),
+            "--only-binary",
+            ":all:",
+            "--force-reinstall",
+        ]
+        if user_only:
+            install_flags.append("--user")
+
+        log.debug(
+            "Approved-wheels sync staging directory: "
+            f"{staging_directory} ({len(selected)} wheel(s))"
+        )
+
+        return sync.sync(
+            to_install,
+            to_uninstall,
+            dry_run=dry_run,
+            install_flags=install_flags,
+            ask=ask,
+            python_executable=None,
+        )
+    except approved_mode.ApprovedModeError as exc:
+        log.error(str(exc))
+        return 2
+    finally:
+        if staging_directory is not None:
+            shutil.rmtree(staging_directory, ignore_errors=True)

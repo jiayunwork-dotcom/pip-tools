@@ -13,6 +13,7 @@ from click.utils import LazyFile, safecall
 from pip._internal.req import InstallRequirement
 from pip._internal.utils.misc import redact_auth_from_url
 
+from .. import approved as approved_mode
 from .._compat import canonicalize_name, parse_requirements, tempfile_compat
 from .._internal import _pip_api
 from ..build import ProjectMetadata, build_project_metadata
@@ -89,6 +90,7 @@ def _determine_linesep(
 @options.extra
 @options.all_extras
 @options.find_links
+@options.approved_wheels
 @options.index_url
 @options.no_index
 @options.extra_index_url
@@ -134,6 +136,7 @@ def cli(
     extras: tuple[str, ...],
     all_extras: bool,
     find_links: tuple[str, ...],
+    approved_wheels: str | None,
     index_url: str,
     no_index: bool,
     extra_index_url: tuple[str, ...],
@@ -248,6 +251,28 @@ def cli(
         raise click.BadArgumentUsage(
             f"input and output filenames must not be matched: {output_file.name}"
         )
+
+    if approved_wheels is not None:
+        _compile_approved_wheels(
+            approved_wheels_file=approved_wheels,
+            find_links=find_links,
+            src_files=src_files,
+            output_file=output_file,
+            dry_run=dry_run,
+            pre=pre,
+            emit_header=header,
+            newline=newline,
+            extras=extras,
+            all_extras=all_extras,
+            constraint=constraint,
+            build_deps_targets=build_deps_targets,
+            all_build_deps=all_build_deps,
+            only_build_deps=only_build_deps,
+            index_url=index_url,
+            extra_index_url=extra_index_url,
+            pip_args_str=pip_args_str,
+        )
+        return
 
     if config:
         log.debug(f"Using pip-tools configuration defaults found in '{config !s}'.")
@@ -546,3 +571,116 @@ def cli(
 
     if dry_run:
         log.info("Dry-run, so nothing updated.")
+
+
+def _compile_approved_wheels(
+    *,
+    approved_wheels_file: str,
+    find_links: tuple[str, ...],
+    src_files: tuple[str, ...],
+    output_file: LazyFile | _t.IO[_t.Any],
+    dry_run: bool,
+    pre: bool | None,
+    emit_header: bool,
+    newline: str,
+    extras: tuple[str, ...],
+    all_extras: bool,
+    constraint: tuple[str, ...],
+    build_deps_targets: tuple[BuildTargetT, ...],
+    all_build_deps: bool,
+    only_build_deps: bool,
+    index_url: str | None,
+    extra_index_url: tuple[str, ...],
+    pip_args_str: str | None,
+) -> None:
+    """
+    Compile a lock in the closed-world ``--approved-wheels`` mode.
+
+    All validation and solving happens before the output lock is touched, so
+    any failure exits with code 2 and leaves a pre-existing lock intact.
+    """
+    try:
+        if extras or all_extras:
+            raise approved_mode.ApprovedModeError(
+                "--extra/--all-extras are not supported with --approved-wheels; "
+                "this mode handles plain package names and version constraints."
+            )
+        if constraint:
+            raise approved_mode.ApprovedModeError(
+                "--constraint is not supported with --approved-wheels; put version "
+                "constraints directly in the requirements input."
+            )
+        if build_deps_targets or all_build_deps or only_build_deps:
+            raise approved_mode.ApprovedModeError(
+                "--build-deps-for, --all-build-deps and --only-build-deps are not "
+                "supported with --approved-wheels."
+            )
+        if index_url is not None:
+            raise approved_mode.ApprovedModeError(
+                "--index-url is not allowed with --approved-wheels: the "
+                "--find-links DIR is the only artifact source."
+            )
+        if extra_index_url:
+            raise approved_mode.ApprovedModeError(
+                "--extra-index-url is not allowed with --approved-wheels: the "
+                "--find-links DIR is the only artifact source."
+            )
+        forbidden_args = approved_mode.find_forbidden_pip_args(pip_args_str)
+        if forbidden_args:
+            raise approved_mode.ApprovedModeError(
+                "Source-selection arguments passed via --pip-args are not allowed "
+                "with --approved-wheels: " + ", ".join(forbidden_args)
+            )
+
+        directories = approved_mode.validate_find_links(find_links)
+        approved_digests = approved_mode.load_approved_digests(approved_wheels_file)
+
+        roots: list[approved_mode.ApprovedRootRequirement] = []
+        for src_file in src_files:
+            if src_file == "-":
+                roots.extend(
+                    approved_mode.parse_approved_requirements_text(
+                        sys.stdin.read(), source="<stdin>"
+                    )
+                )
+            elif os.path.basename(src_file) in METADATA_FILENAMES:
+                raise approved_mode.ApprovedModeError(
+                    "--approved-wheels mode supports requirements files only; "
+                    "setup.py, setup.cfg and pyproject.toml inputs are not allowed."
+                )
+            else:
+                roots.extend(approved_mode.parse_approved_requirements_file(src_file))
+
+        catalog = approved_mode.scan_approved_wheels(directories, approved_digests)
+        selected = approved_mode.solve_approved(
+            roots, catalog, allow_prereleases=bool(pre)
+        )
+        selected_wheels = [selected[name] for name in sorted(selected)]
+        payload = approved_mode.render_approved_lock(
+            selected_wheels, include_header=emit_header
+        )
+        linesep = _determine_linesep(
+            strategy=newline, filenames=(output_file.name, *src_files)
+        )
+        if linesep != "\n":
+            payload = payload.replace("\n", linesep)
+    except approved_mode.ApprovedModeError as exc:
+        log.error(str(exc))
+        sys.exit(2)
+
+    for line in payload.splitlines():
+        log.info(line)
+
+    if dry_run:
+        log.info("Dry-run, so nothing updated.")
+        return
+
+    try:
+        approved_mode.write_lock_atomically(output_file.name, payload)
+    except approved_mode.ApprovedModeError as exc:
+        log.error(str(exc))
+        sys.exit(2)
+
+    log.info(
+        f"Pinned {len(selected_wheels)} approved wheel(s) into {output_file.name}."
+    )

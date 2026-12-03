@@ -576,6 +576,41 @@ $ pip-sync requirements.txt --pip-args "--no-cache-dir --no-deps"
 `setuptools`, `pip`, or `pip-tools` itself.
 Use `python -m pip install --upgrade` to upgrade those packages.
 
+### Approving wheels by SHA-256 (`--approved-wheels`)
+
+For deployments that approve artifacts by the SHA-256 digest of the exact
+wheel bytes, both commands support an approved-wheels mode:
+
+```console
+$ pip-compile \
+    --approved-wheels APPROVED.txt \
+    --find-links WHEEL_DIR \
+    -o requirements.txt \
+    requirements.in
+
+$ pip-sync \
+    --approved-wheels APPROVED.txt \
+    --find-links WHEEL_DIR \
+    requirements.txt
+```
+
+`APPROVED.txt` is a UTF-8 list of 64-character lowercase SHA-256 digests
+(blank lines ignored). `WHEEL_DIR` is the sole source and only
+interpreter-compatible wheels whose actual bytes are approved are used;
+dependencies are solved from the selected wheels' own metadata, including
+backtracking between same-name/same-version wheel variants. The lock pins
+each package to exactly one selected wheel with one
+`--hash=sha256:<digest>`, and `pip-sync` re-verifies the whole lock, stages
+the just-hashed bytes for installation (so later changes to `WHEEL_DIR`
+cannot swap artifacts), and reinstalls locked packages even when the same
+version is already present. Malformed manifests or locks, dependency
+mismatches, missing/withdrawn artifacts, unsolvable compiles and conflicting
+options all exit with status `2` without replacing the old lock or changing
+the environment. Omitting `--approved-wheels` keeps the original behavior.
+
+See [Approved-wheels mode](docs/approved-wheels.md) for the full format,
+restrictions and workflow.
+
 ### Should I commit `requirements.in` and `requirements.txt` to source control?
 
 Generally, yes. If you want a reproducible environment installation available
