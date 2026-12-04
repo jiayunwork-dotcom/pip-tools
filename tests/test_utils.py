@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import logging
 import operator
 import os
 import shlex
+import subprocess
 import sys
 import typing as _t
 from pathlib import Path
@@ -13,7 +15,11 @@ import pytest
 from click import BadOptionUsage, Context, FileError
 from pip._internal.req import InstallRequirement
 from pip._internal.resolution.resolvelib.requirements import SpecifierRequirement
+from pip._vendor.packaging.markers import (
+    default_environment as default_marker_environment,
+)
 
+from piptools.exceptions import TargetEnvironmentError
 from piptools.scripts.compile import cli as compile_cli
 from piptools.utils import (
     as_tuple,
@@ -26,6 +32,7 @@ from piptools.utils import (
     get_compile_command,
     get_hashes_from_ireq,
     get_sys_path_for_python_executable,
+    get_target_environment_info,
     is_pinned_requirement,
     is_url_requirement,
     key_from_ireq,
@@ -643,6 +650,116 @@ def test_get_sys_path_for_python_executable():
     # not testing for equality, because pytest adds extra paths into current sys.path
     for path in result:
         assert path in sys.path
+
+
+def test_get_target_environment_info_for_current_interpreter():
+    """The snapshot snippet reports the same marker values as the process."""
+    info = get_target_environment_info(sys.executable)
+
+    assert info["sys_path"], "target sys.path should not be empty"
+    assert all(
+        isinstance(path, str) and os.path.isabs(path) for path in info["sys_path"]
+    )
+
+    markers = info["marker_environment"]
+    current = default_marker_environment()
+    assert markers.keys() == current.keys() or set(markers) == set(current)
+    for key, value in markers.items():
+        assert isinstance(value, str)
+        assert markers[key] == current[key], key
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the fake target is a POSIX shebang executable",
+)
+def test_get_target_environment_info_for_different_python(tmp_path):
+    """A fake target executable's canned snapshot is parsed and validated."""
+    fake_python = tmp_path / "fake-target-python"
+    fake_python.write_text(
+        f"#!{sys.executable}\n"
+        "import json\n"
+        "print(json.dumps({\n"
+        "  'sys_path': ['/tmp/fake-target/site-packages'],\n"
+        "  'marker_environment': {\n"
+        "    'implementation_name': 'cpython',\n"
+        "    'implementation_version': '3.9.18',\n"
+        "    'os_name': 'posix',\n"
+        "    'platform_machine': 'x86_64',\n"
+        "    'platform_release': '6.0',\n"
+        "    'platform_system': 'Linux',\n"
+        "    'platform_version': '#1',\n"
+        "    'python_full_version': '3.9.18',\n"
+        "    'platform_python_implementation': 'CPython',\n"
+        "    'python_version': '3.9',\n"
+        "    'sys_platform': 'linux',\n"
+        "  },\n"
+        "}))\n"
+    )
+    fake_python.chmod(0o700)
+
+    info = get_target_environment_info(str(fake_python))
+
+    assert info["sys_path"] == ["/tmp/fake-target/site-packages"]
+    assert info["marker_environment"]["python_version"] == "3.9"
+    assert info["marker_environment"]["sys_platform"] == "linux"
+
+
+def test_get_target_environment_info_missing_executable():
+    with pytest.raises(TargetEnvironmentError):
+        get_target_environment_info("/nonexistent/python-executable-piptools-test")
+
+
+def test_get_target_environment_info_snippet_fails(monkeypatch):
+    from piptools.utils import _subprocess
+
+    def _raise(*_args, **_kwargs):
+        raise subprocess.CalledProcessError(1, "python")
+
+    monkeypatch.setattr(_subprocess, "run_python_snippet", _raise)
+
+    with pytest.raises(TargetEnvironmentError):
+        get_target_environment_info(sys.executable)
+
+
+def test_get_target_environment_info_invalid_json(monkeypatch):
+    from piptools.utils import _subprocess
+
+    monkeypatch.setattr(
+        _subprocess, "run_python_snippet", lambda *_args, **_kwargs: "not json"
+    )
+
+    with pytest.raises(TargetEnvironmentError, match="invalid environment"):
+        get_target_environment_info(sys.executable)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    (
+        json.dumps({"sys_path": [], "marker_environment": {}}),
+        json.dumps(
+            {
+                "sys_path": "not-a-list",
+                "marker_environment": {"python_version": "3.9"},
+            }
+        ),
+        json.dumps(
+            {
+                "sys_path": [],
+                "marker_environment": {"python_version": 3.9},
+            }
+        ),
+    ),
+)
+def test_get_target_environment_info_malformed_snapshot(monkeypatch, payload):
+    from piptools.utils import _subprocess
+
+    monkeypatch.setattr(
+        _subprocess, "run_python_snippet", lambda *_args, **_kwargs: payload
+    )
+
+    with pytest.raises(TargetEnvironmentError):
+        get_target_environment_info(sys.executable)
 
 
 @pytest.mark.parametrize(

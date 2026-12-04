@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 import typing as _t
 from collections.abc import Iterable, Iterator
@@ -35,6 +36,7 @@ from piptools.locations import DEFAULT_CONFIG_FILE_NAMES
 
 from ._compat import canonicalize_name
 from ._internal import _subprocess
+from .exceptions import TargetEnvironmentError
 
 _KT = _t.TypeVar("_KT")
 _VT = _t.TypeVar("_VT")
@@ -434,6 +436,136 @@ def get_sys_path_for_python_executable(python_executable: str) -> list[str]:
     assert isinstance(paths, list)
     assert all(isinstance(i, str) for i in paths)
     return [os.path.abspath(path) for path in paths]
+
+
+#: Snippet executed in the *target* interpreter (``--python-executable``) to
+#: obtain one consistent snapshot of its ``sys.path`` and the PEP 508
+#: environment markers.  It only uses the Python standard library, so the
+#: target needs nothing but a working interpreter (and a supported pip for
+#: the install/uninstall step); pip-tools itself is never imported there and
+#: no third-party module from the target is imported into the initiator.
+_TARGET_ENVIRONMENT_SNIPPET = """\
+import json
+import os
+import platform
+import sys
+
+
+def _format_implementation_version(version):
+    # Mirror packaging.markers.format_full_version for sys.implementation.version.
+    try:
+        text = "{0.major}.{0.minor}.{0.micro}".format(version)
+        releaselevel = getattr(version, "releaselevel", "final")
+        if releaselevel != "final":
+            text += releaselevel[0] + str(getattr(version, "serial", 0))
+        return text
+    except Exception:
+        return platform.python_version()
+
+
+marker_environment = {
+    "implementation_name": sys.implementation.name,
+    "implementation_version": _format_implementation_version(
+        sys.implementation.version
+    ),
+    "os_name": os.name,
+    "platform_machine": platform.machine(),
+    "platform_release": platform.release(),
+    "platform_system": platform.system(),
+    "platform_version": platform.version(),
+    "python_full_version": platform.python_version(),
+    "platform_python_implementation": platform.python_implementation(),
+    "python_version": ".".join(platform.python_version_tuple()[:2]),
+    "sys_platform": sys.platform,
+}
+sys_path = [os.path.abspath(path) for path in sys.path]
+print(json.dumps({"sys_path": sys_path, "marker_environment": marker_environment}))
+"""
+
+#: Marker variables every PEP 508 evaluation may rely on.
+_TARGET_MARKER_KEYS = (
+    "implementation_name",
+    "implementation_version",
+    "os_name",
+    "platform_machine",
+    "platform_release",
+    "platform_system",
+    "platform_version",
+    "python_full_version",
+    "platform_python_implementation",
+    "python_version",
+    "sys_platform",
+)
+
+
+def get_target_environment_info(
+    python_executable: str,
+) -> dict[str, list[str] | dict[str, str]]:
+    """
+    Return the target interpreter's ``sys.path`` and marker environment.
+
+    A single subprocess call produces the whole snapshot used for one
+    ``pip-sync`` invocation, so lock entries and protection relationships
+    are judged against the same target state.  The returned mapping has the
+    keys ``sys_path`` (a list of absolute paths) and ``marker_environment``
+    (a ``{marker variable: value}`` mapping).
+
+    :raises TargetEnvironmentError: if the target cannot be executed or its
+        introspection output cannot be parsed/validated.
+    """
+    try:
+        output = _subprocess.run_python_snippet(
+            python_executable, _TARGET_ENVIRONMENT_SNIPPET
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        raise TargetEnvironmentError(
+            "Could not inspect the target Python executable "
+            f"{python_executable!r}: {exc}"
+        ) from exc
+
+    try:
+        data = json.loads(output)
+    except json.JSONDecodeError as exc:
+        raise TargetEnvironmentError(
+            "Target Python executable "
+            f"{python_executable!r} returned invalid environment information: {exc}"
+        ) from exc
+
+    if not isinstance(data, dict):
+        raise TargetEnvironmentError(
+            "Target Python executable "
+            f"{python_executable!r} returned an unexpected environment snapshot"
+        )
+
+    raw_paths = data.get("sys_path")
+    raw_markers = data.get("marker_environment")
+    if (
+        not isinstance(raw_paths, list)
+        or not all(isinstance(path, str) for path in raw_paths)
+        or not isinstance(raw_markers, dict)
+        or not all(
+            isinstance(key, str) and isinstance(value, str)
+            for key, value in raw_markers.items()
+        )
+    ):
+        raise TargetEnvironmentError(
+            "Target Python executable "
+            f"{python_executable!r} returned malformed sys.path or marker "
+            "environment information"
+        )
+
+    missing_keys = [key for key in _TARGET_MARKER_KEYS if key not in raw_markers]
+    if missing_keys:
+        raise TargetEnvironmentError(
+            "Target Python executable "
+            f"{python_executable!r} did not report marker variables: "
+            + ", ".join(missing_keys)
+        )
+
+    return {
+        "sys_path": [os.path.abspath(path) for path in raw_paths],
+        "marker_environment": dict(raw_markers),
+    }
 
 
 def omit_list_value(lst: list[_T], value: _T) -> list[_T]:

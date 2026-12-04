@@ -15,6 +15,16 @@ class PipToolsError(Exception):
     pass
 
 
+class TargetEnvironmentError(PipToolsError):
+    """The environment targeted by ``--python-executable`` cannot be inspected.
+
+    Raised when the target interpreter cannot report the information needed
+    to evaluate PEP 508 markers (or its installed distributions cannot be
+    read).  The sync CLI turns this into exit code 2 before printing a plan
+    or invoking pip.
+    """
+
+
 class NoCandidateFound(PipToolsError):
     def __init__(
         self,

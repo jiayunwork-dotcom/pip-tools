@@ -15,6 +15,7 @@ from pip._internal.utils.direct_url_helpers import (
     direct_url_as_pep440_direct_reference,
     direct_url_from_link,
 )
+from pip._vendor.packaging.markers import Marker
 
 from ._compat import Distribution, canonicalize_name, get_dev_pkgs
 from .exceptions import IncompatibleRequirements
@@ -28,6 +29,11 @@ from .utils import (
     key_from_req,
 )
 
+#: PEP 508 marker variables as reported by the environment being synced.
+#: ``None`` means "evaluate against the interpreter running pip-tools",
+#: preserving the historical behavior when no target snapshot is supplied.
+MarkerEnvironment = Mapping[str, str]
+
 PACKAGES_TO_IGNORE = [
     "-markerlib",
     "pip",
@@ -39,8 +45,39 @@ PACKAGES_TO_IGNORE = [
 ]
 
 
+def marker_is_active(
+    marker: Marker | None, marker_environment: MarkerEnvironment | None
+) -> bool:
+    """Evaluate a PEP 508 marker against the sync target environment.
+
+    A missing marker always matches.  When ``marker_environment`` is ``None``
+    the marker is evaluated against the current (initiating) interpreter,
+    matching :meth:`InstallRequirement.match_markers` for the default sync
+    path.  Otherwise the target's marker variables override the current
+    process defaults and ``extra`` is forced to the empty string, i.e. no
+    extras are requested by ``pip-sync``.
+    """
+    if marker is None:
+        return True
+    if marker_environment is None:
+        return marker.evaluate({"extra": ""})
+    return marker.evaluate({**marker_environment, "extra": ""})
+
+
+def requirement_matches_target(
+    ireq: InstallRequirement, marker_environment: MarkerEnvironment | None
+) -> bool:
+    """Return whether a lock requirement's markers hold in the target."""
+    if marker_environment is None:
+        # Keep the exact historical evaluation path for the default sync.
+        return ireq.match_markers()
+    return marker_is_active(ireq.markers, marker_environment)
+
+
 def dependency_tree(
-    installed_keys: Mapping[str, Distribution], root_key: str
+    installed_keys: Mapping[str, Distribution],
+    root_key: str,
+    marker_environment: MarkerEnvironment | None = None,
 ) -> set[str]:
     """Calculate the dependency tree for a package.
 
@@ -51,6 +88,11 @@ def dependency_tree(
     {'django': from_line('django==1.8')}
     :param root_key: the key to return the dependency tree for
     :type root_key: str
+    :param marker_environment: PEP 508 marker variables of the environment
+        being synced.  A dependency edge is followed only when its marker
+        holds in this environment *and* the installed version satisfies the
+        declared specifier.  ``None`` evaluates markers in the current
+        process, preserving the default sync behavior.
     """
     dependencies = set()
     queue: collections.deque[Distribution] = collections.deque()
@@ -72,13 +114,18 @@ def dependency_tree(
             if dep_name in installed_keys:
                 dep = installed_keys[dep_name]
 
-                if dep_specifier.specifier.contains(dep.version):
+                if marker_is_active(
+                    dep_specifier.marker, marker_environment
+                ) and dep_specifier.specifier.contains(dep.version):
                     queue.append(dep)
 
     return dependencies
 
 
-def get_dists_to_ignore(installed: Iterable[Distribution]) -> list[str]:
+def get_dists_to_ignore(
+    installed: Iterable[Distribution],
+    marker_environment: MarkerEnvironment | None = None,
+) -> list[str]:
     """Return a collection of package names to ignore by ``pip-sync``.
 
     Based on the currently installed environment.  For example, when pip-tools
@@ -86,15 +133,25 @@ def get_dists_to_ignore(installed: Iterable[Distribution]) -> list[str]:
     of its dependencies (e.g. click).  When pip-tools is not installed
     locally, click should also be installed/uninstalled depending on the given
     requirements.
+
+    Protection is propagated along declared dependency edges only when the
+    edge's marker holds in ``marker_environment`` (the targeted environment
+    for ``--python-executable`` syncs) and the installed version satisfies
+    the declaration.
     """
     installed_keys = {canonicalize_name(r.key): r for r in installed}
     return list(
-        flat_map(lambda req: dependency_tree(installed_keys, req), PACKAGES_TO_IGNORE)
+        flat_map(
+            lambda req: dependency_tree(installed_keys, req, marker_environment),
+            PACKAGES_TO_IGNORE,
+        )
     )
 
 
 def merge(
-    requirements: Iterable[InstallRequirement], ignore_conflicts: bool
+    requirements: Iterable[InstallRequirement],
+    ignore_conflicts: bool,
+    marker_environment: MarkerEnvironment | None = None,
 ) -> ValuesView[InstallRequirement]:
     by_key: dict[str, InstallRequirement] = {}
 
@@ -102,7 +159,7 @@ def merge(
         # Limitation: URL requirements are merged by precise string match, so
         # "file:///example.zip#egg=example", "file:///example.zip", and
         # "example==1.0" will not merge with each other
-        if ireq.match_markers():
+        if requirement_matches_target(ireq, marker_environment):
             key = key_from_ireq(ireq)
 
             if not ignore_conflicts:
@@ -159,11 +216,15 @@ def diff_key_from_req(req: Distribution) -> str:
 def diff(
     compiled_requirements: Iterable[InstallRequirement],
     installed_dists: Iterable[Distribution],
+    marker_environment: MarkerEnvironment | None = None,
 ) -> tuple[set[InstallRequirement], set[str]]:
     """Calculate which packages should be installed or uninstalled.
 
     Compared are the compiled requirements and a list of currently
-    installed modules.
+    installed modules.  Marker applicability is judged against
+    ``marker_environment`` when given (the target of a
+    ``--python-executable`` sync); otherwise the running interpreter is
+    used, as in the default sync path.
     """
     requirements_lut = {diff_key_from_ireq(r): r for r in compiled_requirements}
 
@@ -171,16 +232,20 @@ def diff(
     to_install = set()  # holds InstallRequirement objects
     to_uninstall = set()  # holds keys
 
-    pkgs_to_ignore = get_dists_to_ignore(installed_dists)
+    pkgs_to_ignore = get_dists_to_ignore(installed_dists, marker_environment)
     for dist in installed_dists:
         key = diff_key_from_req(dist)
-        if key not in requirements_lut or not requirements_lut[key].match_markers():
+        if key not in requirements_lut or not requirement_matches_target(
+            requirements_lut[key], marker_environment
+        ):
             to_uninstall.add(key)
         elif requirements_lut[key].specifier.contains(dist.version):
             satisfied.add(key)
 
     for key, requirement in requirements_lut.items():
-        if key not in satisfied and requirement.match_markers():
+        if key not in satisfied and requirement_matches_target(
+            requirement, marker_environment
+        ):
             to_install.add(requirement)
 
     # Make sure to not uninstall any packages that should be ignored

@@ -9,11 +9,38 @@ from unittest import mock
 
 import pytest
 from pip._internal.utils.urls import path_to_url
+from pip._vendor.packaging.markers import (
+    default_environment as default_marker_environment,
+)
 
 from piptools.exceptions import IncompatibleRequirements
-from piptools.sync import dependency_tree, diff, merge, sync
+from piptools.sync import (
+    dependency_tree,
+    diff,
+    get_dists_to_ignore,
+    merge,
+    sync,
+)
+from piptools.utils import key_from_ireq
 
 from .constants import PACKAGES_PATH
+
+
+def target_marker_environment(
+    python_version: str = "3.9", sys_platform: str = "linux", **overrides: str
+) -> dict[str, str]:
+    """Build a full PEP 508 marker environment for a fake target.
+
+    The values start from the running interpreter's defaults so that marker
+    keys not overridden here stay valid, while the keys relevant to the
+    regression scenarios are pinned to the simulated target.
+    """
+    environment = dict(default_marker_environment())
+    environment["python_version"] = python_version
+    environment["python_full_version"] = f"{python_version}.18"
+    environment["sys_platform"] = sys_platform
+    environment.update(overrides)
+    return environment
 
 
 @pytest.fixture
@@ -213,6 +240,222 @@ def test_diff_should_uninstall_with_markers(fake_dist, from_line):
     to_install, to_uninstall = diff(reqs, installed)
     assert to_install == set()
     assert to_uninstall == {"subprocess32"}
+
+
+# ---------------------------------------------------------------------------
+# Target-environment marker handling (pip-sync --python-executable)
+# ---------------------------------------------------------------------------
+
+
+def test_merge_evaluates_markers_against_target_environment(from_line):
+    """Lock entries inactive in the target are dropped during merge."""
+    target_env = target_marker_environment(python_version="3.9")
+    requirements = [
+        from_line("shared-pkg==1.0.0 ; python_version < '3.10'"),
+        from_line("other-pkg==2.0.0 ; python_version >= '3.10'"),
+    ]
+
+    merged = merge(requirements, ignore_conflicts=False, marker_environment=target_env)
+
+    assert {key_from_ireq(req) for req in merged} == {"shared-pkg"}
+
+
+def test_merge_inactive_target_entry_does_not_trigger_conflict(from_line):
+    """Conflicting pins isolated by markers exclusive to the target are fine."""
+    # The initiating interpreter is Python 3.11 (>= 3.10), but the target is
+    # Python 3.9 (< 3.10): only the ``six<1`` entry is active in the target.
+    target_env = target_marker_environment(python_version="3.9")
+    requirements = [
+        from_line("six>1.0 ; python_version >= '3.10'"),
+        from_line("six<1.0 ; python_version < '3.10'"),
+    ]
+
+    merged = merge(requirements, ignore_conflicts=False, marker_environment=target_env)
+
+    assert len(list(merged)) == 1
+    merged_req = next(iter(merged))
+    assert str(merged_req.specifier) == "<1.0"
+
+
+def test_merge_conflict_between_entries_active_in_target_raises(from_line):
+    """When both conflicting entries hold in the target, the old rule applies."""
+    target_env = target_marker_environment(sys_platform="linux")
+    requirements = [
+        from_line("six>1.0 ; sys_platform == 'linux'"),
+        from_line("six<1.0 ; sys_platform == 'linux'"),
+    ]
+
+    with pytest.raises(IncompatibleRequirements):
+        merge(requirements, ignore_conflicts=False, marker_environment=target_env)
+
+
+def test_merge_conflict_active_in_target_respects_force(from_line):
+    """``--force`` keeps the last active target entry, as on the default path."""
+    target_env = target_marker_environment(sys_platform="linux")
+    requirements = [
+        from_line("six==1.0 ; sys_platform == 'linux'"),
+        from_line("six==2.0 ; sys_platform == 'linux'"),
+    ]
+
+    merged = merge(requirements, ignore_conflicts=True, marker_environment=target_env)
+
+    assert len(list(merged)) == 1
+    assert next(iter(merged)).specifier == from_line("six==2.0").specifier
+
+
+def test_diff_ignores_lock_entry_inactive_in_target(fake_dist, from_line):
+    """An inactive target entry cannot make an installed dist satisfy the lock."""
+    target_env = target_marker_environment(python_version="3.9")
+    installed = [fake_dist("other-pkg==2.0.0")]
+    reqs = [from_line("other-pkg==2.0.0 ; python_version >= '3.10'")]
+
+    to_install, to_uninstall = diff(reqs, installed, marker_environment=target_env)
+
+    assert to_install == set()
+    assert to_uninstall == {"other-pkg"}
+
+
+def test_diff_installs_entry_active_only_in_target(from_line):
+    """An entry false under the initiator but true in the target is installed."""
+    target_env = target_marker_environment(python_version="3.9")
+    reqs = [from_line("shared-pkg==1.0.0 ; python_version < '3.10'")]
+
+    to_install, to_uninstall = diff(reqs, [], marker_environment=target_env)
+
+    assert len(to_install) == 1
+    installed_req = next(iter(to_install))
+    assert str(installed_req.req) == "shared-pkg==1.0.0"
+    assert str(installed_req.markers) == 'python_version < "3.10"'
+    assert to_uninstall == set()
+
+
+def test_diff_matches_installed_version_for_target_active_marker(fake_dist, from_line):
+    target_env = target_marker_environment(python_version="3.9")
+    installed = [fake_dist("shared-pkg==1.0.0")]
+    reqs = [from_line("shared-pkg==1.0.0 ; python_version < '3.10'")]
+
+    assert diff(reqs, installed, marker_environment=target_env) == (set(), set())
+
+
+@pytest.mark.parametrize(
+    ("python_version", "sys_platform", "expected"),
+    (
+        # Target Python 3.9 on Linux: both marker edges hold.
+        ("3.9", "linux", {"pip-tools", "fake-dep", "fake-trans"}),
+        # Target Python 3.11: the python_version edge to fake-dep is dead,
+        # so protection stops at pip-tools.
+        ("3.11", "linux", {"pip-tools"}),
+        # Target Python 3.9 on Windows: the first edge holds but the
+        # sys_platform-gated indirect edge to fake-trans does not.
+        ("3.9", "win32", {"pip-tools", "fake-dep"}),
+    ),
+)
+def test_dependency_tree_markers_evaluated_against_target(
+    fake_dist, python_version, sys_platform, expected
+):
+    installed = {
+        distribution.key: distribution
+        for distribution in (
+            fake_dist(
+                "pip-tools==1",
+                ["fake-dep>=1 ; python_version < '3.10'"],
+            ),
+            fake_dist(
+                "fake-dep==2",
+                ["fake-trans>=1 ; sys_platform == 'linux'"],
+            ),
+            fake_dist("fake-trans==1"),
+        )
+    }
+    target_env = target_marker_environment(
+        python_version=python_version, sys_platform=sys_platform
+    )
+
+    assert (
+        dependency_tree(installed, "pip-tools", marker_environment=target_env)
+        == expected
+    )
+
+
+def test_dependency_tree_requires_satisfying_installed_version(fake_dist):
+    """A marker-active edge still fails to propagate when the version misses."""
+    target_env = target_marker_environment(python_version="3.9")
+    installed = {
+        distribution.key: distribution
+        for distribution in (
+            fake_dist(
+                "pip-tools==1",
+                ["fake-dep>=1 ; python_version < '3.10'"],
+            ),
+            fake_dist("fake-dep==0.5"),
+        )
+    }
+
+    assert dependency_tree(installed, "pip-tools", marker_environment=target_env) == {
+        "pip-tools"
+    }
+
+
+def test_get_dists_to_ignore_uses_alternative_protection_relationships(fake_dist):
+    """A failed marker edge does not unprotect a package reached elsewhere."""
+    # Target is Python 3.11: the pip-tools -> shared-dep marker edge is dead,
+    # but the ungated pip -> shared-dep edge still protects shared-dep.
+    target_env = target_marker_environment(python_version="3.11")
+    installed = [
+        fake_dist(
+            "pip-tools==1",
+            [
+                "shared-dep>=1 ; python_version < '3.10'",
+                "orphan-dep>=1 ; python_version < '3.10'",
+            ],
+        ),
+        fake_dist("pip==26.0", ["shared-dep>=1"]),
+        fake_dist("shared-dep==1.0"),
+        fake_dist("orphan-dep==1.0"),
+    ]
+
+    ignored = set(get_dists_to_ignore(installed, marker_environment=target_env))
+
+    assert {"pip-tools", "pip", "shared-dep"} <= ignored
+    assert "orphan-dep" not in ignored
+
+    # On a Python 3.9 target the pip-tools marker edges hold too, so the
+    # orphan dependency becomes protected as well.
+    py39_env = target_marker_environment(python_version="3.9")
+    ignored_py39 = set(get_dists_to_ignore(installed, marker_environment=py39_env))
+    assert "orphan-dep" in ignored_py39
+
+
+def test_diff_protection_tree_uses_target_markers_end_to_end(fake_dist, from_line):
+    """The full diff protects target-only tool dependencies via target markers."""
+    target_env = target_marker_environment(python_version="3.9")
+    installed = [
+        fake_dist(
+            "pip-tools==9.9.9",
+            ["fake-tool-dep>=1.0 ; python_version < '3.10'"],
+        ),
+        fake_dist(
+            "fake-tool-dep==1.2.3",
+            ["fake-transitive>=1.0 ; python_version < '3.10'"],
+        ),
+        fake_dist("fake-transitive==1.0.0"),
+        fake_dist("other-pkg==2.0.0"),
+    ]
+    # This lock entry is active under the initiating Python 3.11 but not
+    # under the simulated Python 3.9 target.
+    reqs = [from_line("other-pkg==2.0.0 ; python_version >= '3.10'")]
+
+    to_install, to_uninstall = diff(reqs, installed, marker_environment=target_env)
+
+    assert to_install == set()
+    assert to_uninstall == {"other-pkg"}
+
+    # With the initiating (Python 3.11) marker environment the protection
+    # edges are dead and the tool dependencies would be uninstalled -- the
+    # bug being fixed.
+    initiator_env = target_marker_environment(python_version="3.11")
+    _, buggy_uninstall = diff(reqs, installed, marker_environment=initiator_env)
+    assert buggy_uninstall == {"fake-tool-dep", "fake-transitive"}
 
 
 def test_diff_leave_packaging_packages_alone(fake_dist, from_line):

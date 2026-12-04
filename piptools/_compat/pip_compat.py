@@ -68,13 +68,16 @@ class Distribution:
 
         This doesn't fulfill that API's ``extras`` parameter but
         satisfies the needs of pip-tools.
+
+        All declared requirements are retained together with their markers;
+        marker applicability is evaluated by the sync planning code against
+        the environment being synced (which may be a separate
+        ``--python-executable`` target).  Evaluating the markers here in the
+        initiating process would silently drop dependencies that only hold
+        in the target.  Extra-gated requirements are excluded later because
+        sync evaluates markers with ``extra`` set to the empty string.
         """
-        reqs = (Requirement.parse(req) for req in (dist._dist.requires or ()))
-        requires = [
-            req
-            for req in reqs
-            if not req.marker or req.marker.evaluate({"extra": None})
-        ]
+        requires = [Requirement.parse(req) for req in (dist._dist.requires or ())]
         return cls(dist._dist.name, dist._dist.version, requires, dist.direct_url)
 
 

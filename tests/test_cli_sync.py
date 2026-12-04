@@ -3,11 +3,16 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from pathlib import Path
 from unittest import mock
 
 import pytest
+from pip._vendor.packaging.markers import (
+    default_environment as default_marker_environment,
+)
 from pip._vendor.packaging.version import Version
 
+from piptools.exceptions import TargetEnvironmentError
 from piptools.scripts import sync
 from piptools.scripts.sync import cli
 
@@ -467,3 +472,388 @@ def test_tool_specific_config_option(run, runner, make_config_file):
 
     assert out.exit_code == 1
     assert "Would install:" in out.stdout
+
+
+# ---------------------------------------------------------------------------
+# --python-executable: marker evaluation and protection use the TARGET env
+# ---------------------------------------------------------------------------
+
+FAKE_TARGET_EXECUTABLE = "/opt/pip-tools-test/fake-target-python"
+
+SHARED_LOCK_LINES = (
+    "shared-pkg==1.0.0 ; python_version < '3.10'\n"
+    "other-pkg==2.0.0 ; python_version >= '3.10'\n"
+)
+
+#: Metadata of a target that has pip-tools installed with a dependency that
+#: is only declared on Python < 3.10, plus its indirect dependency.
+TARGET_TOOL_TREE = (
+    (
+        "pip-tools",
+        "9.9.9",
+        ("fake-tool-dep>=1.0 ; python_version < '3.10'",),
+    ),
+    (
+        "fake-tool-dep",
+        "1.2.3",
+        ("fake-transitive>=1.0 ; python_version < '3.10'",),
+    ),
+    ("fake-transitive", "1.0.0", ()),
+    ("other-pkg", "2.0.0", ()),
+)
+
+
+def _target_marker_environment(python_version: str = "3.9") -> dict[str, str]:
+    environment = dict(default_marker_environment())
+    environment["python_version"] = python_version
+    environment["python_full_version"] = f"{python_version}.18"
+    return environment
+
+
+def _write_fake_target_tree(
+    site_packages: Path,
+    dists: tuple[tuple[str, str, tuple[str, ...]], ...] = TARGET_TOOL_TREE,
+) -> None:
+    site_packages.mkdir(parents=True, exist_ok=True)
+    for name, version, requires in dists:
+        dist_info = site_packages / f"{name.replace('-', '_')}-{version}.dist-info"
+        dist_info.mkdir(parents=True, exist_ok=True)
+        metadata = [
+            "Metadata-Version: 2.1",
+            f"Name: {name}",
+            f"Version: {version}",
+            *[f"Requires-Dist: {requirement}" for requirement in requires],
+        ]
+        (dist_info / "METADATA").write_text("\n".join(metadata) + "\n")
+
+
+def _write_fake_target_executable(
+    target_dir: Path,
+    site_packages: Path,
+    markers: dict[str, str],
+    *,
+    snapshot_mode: str = "json",
+) -> Path:
+    """Create a POSIX executable that double as a different Python target.
+
+    It answers the two introspection snippets pip-tools sends: the pip
+    version check (delegated to the test interpreter, which has pip) and
+    the combined sys.path/marker snapshot (canned, so the simulated target
+    can differ from the running interpreter).
+    """
+    executable = target_dir / "fake-target-python"
+    script = f"""\
+#!{sys.executable}
+import json
+import sys
+
+SITE_PACKAGES = {str(site_packages)!r}
+MARKERS = {markers!r}
+SNAPSHOT_MODE = {snapshot_mode!r}
+
+code = sys.argv[2] if len(sys.argv) >= 3 else ""
+if "pip.__version__" in code:
+    import pip
+
+    print(pip.__version__)
+elif "marker_environment" in code:
+    if SNAPSHOT_MODE == "failure":
+        print("target snapshot broken", file=sys.stderr)
+        sys.exit(5)
+    if SNAPSHOT_MODE == "bad-json":
+        print("this is not json")
+    else:
+        print(json.dumps({{"sys_path": [SITE_PACKAGES], "marker_environment": MARKERS}}))
+elif "sys.path" in code:
+    print(json.dumps([SITE_PACKAGES]))
+else:
+    sys.exit(3)
+"""
+    executable.write_text(script)
+    executable.chmod(0o700)
+    return executable
+
+
+def _plan_section(output: str, header: str) -> list[str]:
+    lines = output.splitlines()
+    if header not in lines:
+        return []
+    start = lines.index(header) + 1
+    section = []
+    for line in lines[start:]:
+        if line.startswith("Would "):
+            break
+        if line.strip():
+            section.append(line)
+    return section
+
+
+def test_python_executable_sync_plans_with_target_markers_and_protection(
+    runner, fake_dist, tmp_path
+):
+    """Mocked target snapshot: merge/diff/protection all use target markers."""
+    lock = tmp_path / "shared-lock.txt"
+    lock.write_text(SHARED_LOCK_LINES)
+
+    installed = [
+        fake_dist(
+            "pip-tools==9.9.9",
+            ["fake-tool-dep>=1.0 ; python_version < '3.10'"],
+        ),
+        fake_dist(
+            "fake-tool-dep==1.2.3",
+            ["fake-transitive>=1.0 ; python_version < '3.10'"],
+        ),
+        fake_dist("fake-transitive==1.0.0"),
+        fake_dist("other-pkg==2.0.0"),
+    ]
+    snapshot = sync._TargetEnvironment(
+        marker_environment=_target_marker_environment("3.9"),
+        installed_distributions=installed,
+    )
+
+    with (
+        mock.patch("piptools.scripts.sync._validate_python_executable") as validate,
+        mock.patch(
+            "piptools.scripts.sync._get_target_environment",
+            return_value=snapshot,
+        ) as get_target_environment,
+    ):
+        out = runner.invoke(
+            cli,
+            [
+                str(lock),
+                "--python-executable",
+                FAKE_TARGET_EXECUTABLE,
+                "--dry-run",
+            ],
+        )
+
+    assert out.exit_code == 1, out.output
+    get_target_environment.assert_called_once_with(
+        FAKE_TARGET_EXECUTABLE, user_only=False
+    )
+    validate.assert_called_once_with(FAKE_TARGET_EXECUTABLE)
+
+    assert "Would install:" in out.stdout
+    assert "shared-pkg==1.0.0" in out.stdout
+    assert _plan_section(out.stdout, "Would uninstall:") == ["  other-pkg"]
+    # The marker-gated tool dependency chain is protected via target markers.
+    assert "fake-tool-dep" not in out.stdout
+    assert "fake-transitive" not in out.stdout
+
+
+def test_dry_run_plan_matches_actual_sync_plan(runner, fake_dist, tmp_path):
+    """--dry-run and a real run compute the same install/uninstall plan."""
+    lock = tmp_path / "shared-lock.txt"
+    lock.write_text(SHARED_LOCK_LINES)
+
+    installed = [
+        fake_dist(
+            "pip-tools==9.9.9",
+            ["fake-tool-dep>=1.0 ; python_version < '3.10'"],
+        ),
+        fake_dist(
+            "fake-tool-dep==1.2.3",
+            ["fake-transitive>=1.0 ; python_version < '3.10'"],
+        ),
+        fake_dist("fake-transitive==1.0.0"),
+        fake_dist("other-pkg==2.0.0"),
+    ]
+    snapshot = sync._TargetEnvironment(
+        marker_environment=_target_marker_environment("3.9"),
+        installed_distributions=installed,
+    )
+
+    with (
+        mock.patch("piptools.scripts.sync._validate_python_executable"),
+        mock.patch(
+            "piptools.scripts.sync._get_target_environment",
+            return_value=snapshot,
+        ),
+    ):
+        dry_out = runner.invoke(
+            cli,
+            [
+                str(lock),
+                "--python-executable",
+                FAKE_TARGET_EXECUTABLE,
+                "--dry-run",
+            ],
+        )
+
+        assert dry_out.exit_code == 1, dry_out.output
+        assert _plan_section(dry_out.stdout, "Would uninstall:") == ["  other-pkg"]
+        dry_install = _plan_section(dry_out.stdout, "Would install:")
+        assert len(dry_install) == 1
+        assert dry_install[0].strip() == "shared-pkg==1.0.0"
+
+        install_req_lines: list[str] = []
+
+        def _capture_pip_command(command, **_kwargs):
+            if len(command) > 3 and command[3] == "install":
+                req_file = command[command.index("-r") + 1]
+                install_req_lines.extend(Path(req_file).read_text().splitlines())
+
+        with mock.patch("piptools.sync.run") as run_mock:
+            run_mock.side_effect = _capture_pip_command
+            real_out = runner.invoke(
+                cli,
+                [str(lock), "--python-executable", FAKE_TARGET_EXECUTABLE],
+            )
+
+    assert real_out.exit_code == 0, real_out.output
+    assert run_mock.call_count == 2
+    uninstall_call = next(
+        call for call in run_mock.call_args_list if call.args[0][3] == "uninstall"
+    )
+    uninstall_command = uninstall_call.args[0]
+    assert uninstall_command[:5] == [
+        FAKE_TARGET_EXECUTABLE,
+        "-m",
+        "pip",
+        "uninstall",
+        "-y",
+    ]
+    assert uninstall_command[5:] == ["other-pkg"]
+    assert install_req_lines == ["shared-pkg==1.0.0"]
+
+
+def test_target_environment_unavailable_exits_2_without_plan_or_pip(runner, tmp_path):
+    """Unreadable target info: exit 2, no partial plan, no pip invocation."""
+    lock = tmp_path / "lock.txt"
+    lock.write_text("six==1.10.0\n")
+
+    with (
+        mock.patch("piptools.scripts.sync._validate_python_executable"),
+        mock.patch(
+            "piptools.scripts.sync._get_target_environment",
+            side_effect=TargetEnvironmentError("target snapshot unavailable"),
+        ),
+        mock.patch("piptools.sync.run") as run_mock,
+    ):
+        out = runner.invoke(
+            cli,
+            [
+                str(lock),
+                "--python-executable",
+                FAKE_TARGET_EXECUTABLE,
+                "--dry-run",
+            ],
+        )
+
+    assert out.exit_code == 2
+    assert "target snapshot unavailable" in out.stderr
+    assert "Would install" not in out.stdout
+    assert "Would uninstall" not in out.stdout
+    run_mock.assert_not_called()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the integration double uses a POSIX shebang executable",
+)
+def test_python_executable_target_markers_end_to_end(runner, tmp_path):
+    """Full loader + metadata scan path against a canned Python 3.9 target."""
+    target_root = tmp_path / "target-py39"
+    site_packages = target_root / "site-packages"
+    _write_fake_target_tree(site_packages)
+    executable = _write_fake_target_executable(
+        target_root, site_packages, _target_marker_environment("3.9")
+    )
+    lock = tmp_path / "shared-lock.txt"
+    lock.write_text(SHARED_LOCK_LINES)
+
+    out = runner.invoke(
+        cli,
+        [str(lock), "--python-executable", str(executable), "--dry-run"],
+    )
+
+    assert out.exit_code == 1, out.output
+    assert _plan_section(out.stdout, "Would uninstall:") == ["  other-pkg"]
+    assert _plan_section(out.stdout, "Would install:") == ["  shared-pkg==1.0.0"]
+    assert "fake-tool-dep" not in out.stdout
+    assert "fake-transitive" not in out.stdout
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the integration double uses a POSIX shebang executable",
+)
+def test_two_targets_in_one_process_use_their_own_marker_snapshots(runner, tmp_path):
+    """Two consecutive CLI calls in one process judge two targets separately."""
+    lock = tmp_path / "shared-lock.txt"
+    lock.write_text(SHARED_LOCK_LINES)
+
+    py39_root = tmp_path / "target-py39"
+    py39_site = py39_root / "site-packages"
+    _write_fake_target_tree(py39_site)
+    py39_executable = _write_fake_target_executable(
+        py39_root, py39_site, _target_marker_environment("3.9")
+    )
+
+    py311_root = tmp_path / "target-py311"
+    py311_site = py311_root / "site-packages"
+    # Same installed metadata and same lock; only the reported markers differ.
+    _write_fake_target_tree(py311_site)
+    py311_executable = _write_fake_target_executable(
+        py311_root, py311_site, _target_marker_environment("3.11")
+    )
+
+    out_py39 = runner.invoke(
+        cli,
+        [str(lock), "--python-executable", str(py39_executable), "--dry-run"],
+    )
+    assert out_py39.exit_code == 1, out_py39.output
+    assert _plan_section(out_py39.stdout, "Would install:") == ["  shared-pkg==1.0.0"]
+    assert _plan_section(out_py39.stdout, "Would uninstall:") == ["  other-pkg"]
+    assert "fake-tool-dep" not in out_py39.stdout
+
+    out_py311 = runner.invoke(
+        cli,
+        [str(lock), "--python-executable", str(py311_executable), "--dry-run"],
+    )
+    assert out_py311.exit_code == 1, out_py311.output
+    # The py<3.10 lock entry is inactive on the 3.11 target, and the
+    # marker-gated protection edges are dead, so the tool deps are uninstalled.
+    assert "Would install:" not in out_py311.stdout
+    assert _plan_section(out_py311.stdout, "Would uninstall:") == [
+        "  fake-tool-dep",
+        "  fake-transitive",
+    ]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the integration double uses a POSIX shebang executable",
+)
+@pytest.mark.parametrize("snapshot_mode", ("failure", "bad-json"))
+def test_python_executable_unreadable_target_exits_2(runner, tmp_path, snapshot_mode):
+    """A target that cannot report its snapshot fails cleanly with code 2."""
+    target_root = tmp_path / "target-broken"
+    site_packages = target_root / "site-packages"
+    _write_fake_target_tree(site_packages)
+    executable = _write_fake_target_executable(
+        target_root,
+        site_packages,
+        _target_marker_environment("3.9"),
+        snapshot_mode=snapshot_mode,
+    )
+    lock = tmp_path / "lock.txt"
+    lock.write_text("six==1.10.0\n")
+
+    with mock.patch("piptools.sync.run") as run_mock:
+        out = runner.invoke(
+            cli,
+            [
+                str(lock),
+                "--python-executable",
+                str(executable),
+                "--dry-run",
+            ],
+        )
+
+    assert out.exit_code == 2, out.output
+    assert "Would install" not in out.stdout
+    assert "Would uninstall" not in out.stdout
+    run_mock.assert_not_called()

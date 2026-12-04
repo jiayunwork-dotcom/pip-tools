@@ -4,9 +4,11 @@ import itertools
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import typing as _t
+from dataclasses import dataclass
 from pathlib import Path
 
 import click
@@ -20,18 +22,33 @@ from .. import approved as approved_mode
 from .. import sync
 from .._compat import Distribution, parse_requirements
 from .._internal import _pip_api
-from ..exceptions import PipToolsError
+from ..exceptions import PipToolsError, TargetEnvironmentError
 from ..logging import log
 from ..repositories import PyPIRepository
 from ..utils import (
     flat_map,
     get_required_pip_specification,
-    get_sys_path_for_python_executable,
+    get_target_environment_info,
 )
 from . import options
 from ._deprecations import filter_deprecated_pip_args
 
 DEFAULT_REQUIREMENTS_FILE = "requirements.txt"
+
+
+@dataclass(frozen=True)
+class _TargetEnvironment:
+    """A single consistent snapshot of the environment being synced.
+
+    ``marker_environment`` is ``None`` for the default (initiating
+    interpreter) sync, in which case marker evaluation keeps using the
+    running process.  For ``--python-executable`` it holds the target's
+    PEP 508 marker variables and ``installed_distributions`` were read from
+    the target's ``sys.path`` metadata without importing target modules.
+    """
+
+    marker_environment: dict[str, str] | None
+    installed_distributions: list[Distribution]
 
 
 @click.command(
@@ -124,6 +141,17 @@ def cli(
     if python_executable:
         _validate_python_executable(python_executable)
 
+    # Obtain the single target-environment snapshot used for every marker
+    # decision and for the protection walk in this invocation.  Failure here
+    # exits 2 before any plan is printed and before pip is invoked.
+    try:
+        target_environment = _get_target_environment(
+            python_executable, user_only=user_only
+        )
+    except TargetEnvironmentError as exc:
+        log.error(str(exc))
+        sys.exit(2)
+
     install_command = _t.cast(InstallCommand, create_command("install"))
     options, _ = install_command.parse_args([])
     session = install_command._build_session(options)
@@ -136,22 +164,20 @@ def cli(
     )
 
     try:
-        merged_requirements = sync.merge(requirements, ignore_conflicts=force)
+        merged_requirements = sync.merge(
+            requirements,
+            ignore_conflicts=force,
+            marker_environment=target_environment.marker_environment,
+        )
     except PipToolsError as e:
         log.error(str(e))
         sys.exit(2)
 
-    paths = (
-        None
-        if python_executable is None
-        else get_sys_path_for_python_executable(python_executable)
+    to_install, to_uninstall = sync.diff(
+        merged_requirements,
+        target_environment.installed_distributions,
+        marker_environment=target_environment.marker_environment,
     )
-    installed_dists = _get_installed_distributions(
-        user_only=user_only,
-        local_only=python_executable is None,
-        paths=paths,
-    )
-    to_install, to_uninstall = sync.diff(merged_requirements, installed_dists)
 
     install_flags = _compose_install_flags(
         finder,
@@ -189,7 +215,16 @@ def _validate_python_executable(python_executable: str) -> None:
         sys.exit(2)
 
     # Ensure that target python executable has the right version of pip installed
-    pip_version = _pip_api.get_pip_version_for_python_executable(python_executable)
+    try:
+        pip_version = _pip_api.get_pip_version_for_python_executable(python_executable)
+    except (OSError, subprocess.SubprocessError) as exc:
+        msg = (
+            "Could not determine the pip version installed in target python "
+            "executable '{}': {}"
+        )
+        log.error(msg.format(python_executable, exc))
+        sys.exit(2)
+
     required_pip_specification = get_required_pip_specification()
     if not required_pip_specification.contains(pip_version, prereleases=True):
         msg = (
@@ -200,6 +235,58 @@ def _validate_python_executable(python_executable: str) -> None:
             msg.format(python_executable, pip_version, required_pip_specification)
         )
         sys.exit(2)
+
+
+def _get_target_environment(
+    python_executable: str | None, *, user_only: bool
+) -> _TargetEnvironment:
+    """Build the consistent environment snapshot used for sync planning.
+
+    Without ``--python-executable`` this is the current interpreter and the
+    historical in-process metadata scan (marker evaluation stays on the
+    initiating process via ``marker_environment=None``).
+
+    With ``--python-executable`` the target reports its ``sys.path`` and
+    PEP 508 marker variables in one subprocess call; installed distributions
+    are then read from those paths through pip's metadata backend, which
+    only reads metadata files and never imports target third-party modules.
+    """
+    if python_executable is None:
+        return _TargetEnvironment(
+            marker_environment=None,
+            installed_distributions=_get_installed_distributions(
+                user_only=user_only,
+                local_only=True,
+                paths=None,
+            ),
+        )
+
+    try:
+        environment_info = get_target_environment_info(python_executable)
+        paths = _t.cast(list[str], environment_info["sys_path"])
+        marker_environment = _t.cast(
+            dict[str, str], environment_info["marker_environment"]
+        )
+        installed_distributions = _get_installed_distributions(
+            user_only=user_only,
+            local_only=False,
+            paths=paths,
+        )
+    except TargetEnvironmentError:
+        raise
+    except Exception as exc:
+        # Metadata scanning or conversion of the target environment failed;
+        # planning cannot proceed reliably, so the CLI exits 2 without a
+        # partial plan or any pip action.
+        raise TargetEnvironmentError(
+            "Could not read installed distributions from target python "
+            f"executable {python_executable!r}: {exc}"
+        ) from exc
+
+    return _TargetEnvironment(
+        marker_environment=marker_environment,
+        installed_distributions=installed_distributions,
+    )
 
 
 def _compose_install_flags(

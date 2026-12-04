@@ -576,6 +576,79 @@ $ pip-sync requirements.txt --pip-args "--no-cache-dir --no-deps"
 `setuptools`, `pip`, or `pip-tools` itself.
 Use `python -m pip install --upgrade` to upgrade those packages.
 
+### Syncing several Python environments with one lock file (`--python-executable`)
+
+A single lock file can be used to synchronize several Python environments
+(e.g. a Python 3.11 and a Python 3.12 virtualenv, or a local and a remote
+interpreter) as long as the lock expresses environment differences with
+[PEP 508 environment markers][environment-markers]. Run `pip-sync` from an
+environment that has pip-tools installed and point it at the target
+interpreter:
+
+<!-- pyml disable-num-lines 5 line-length -->
+<!-- pyml disable-num-lines 5 commands-show-output -->
+```console
+$ pip-sync --python-executable /srv/app/.venv311/bin/python shared-requirements.txt --dry-run
+$ pip-sync --python-executable /srv/app/.venv311/bin/python shared-requirements.txt
+$ pip-sync --python-executable /srv/app/.venv312/bin/python shared-requirements.txt
+```
+
+Every planning decision is made against the **target** interpreter, not the
+one running pip-tools:
+
+- Lock entries whose markers do not hold in the target are ignored when the
+  lock is merged, when installed versions are compared and when the install
+  set is selected. Such an entry neither participates in conflict detection
+  (so mutually exclusive marker-gated pins never conflict on a target where
+  only one of them is active) nor makes an already installed package count as
+  satisfying the lock. Entries that are active in the target are handled with
+  the usual conflict and `--force` rules.
+- The install and uninstall commands are always executed by the specified
+  interpreter (`/srv/app/.venv311/bin/python -m pip ...`). The target only
+  needs a supported `pip`; pip-tools does not have to be installed there, and
+  the pip-tools process never imports third-party modules from the target —
+  it reads the target's installed distribution metadata and asks the target
+  interpreter for its `sys.path` and marker variables with the standard
+  library only.
+- The usual protected tools (`pip`, `pip-tools`, `setuptools`, `wheel`,
+  standard-library and development packages) and their dependency trees are
+  determined from the **target's** installed metadata. A dependency edge
+  protects the next package only when its marker holds in the target and the
+  installed version satisfies the declared specifier; this applies recursively
+  to indirect dependencies. If an edge no longer holds and no other
+  relationship protects the package, it is treated by the ordinary sync rules.
+  Packages installed in the initiating environment play no part in this
+  judgment.
+
+For example, a shared lock may pin environment-specific variants of the same
+package:
+
+```text
+# shared-requirements.txt
+shared-lib==1.4.0 ; python_version < "3.12"
+shared-lib==2.1.0 ; python_version >= "3.12"
+tomli==2.0.1 ; python_version < "3.11"
+```
+
+On a Python 3.11 target the first `shared-lib` pin is active while the
+`>= "3.12"` pin and the `tomli` backport entry (which only applies to
+Python 3.10 and earlier) are not; on a Python 3.12 target only the second
+`shared-lib` pin is active. The same file therefore produces a different,
+correct plan per target.
+
+Always preview the plan first with `--dry-run`; the listed install/uninstall
+items are exactly the plan a real run with the same arguments executes, and a
+dry run leaves the target environment untouched. All marker and protection
+decisions in one invocation use one consistent snapshot of the target
+environment; invoking `pip-sync` twice in the same process (for two targets)
+keeps the two snapshots separate. If the target interpreter or its
+environment information cannot be obtained, `pip-sync` exits with status `2`,
+prints no partial plan and runs no pip install/uninstall.
+
+Omitting `--python-executable`, or passing the interpreter that runs
+pip-tools itself, keeps the classic behavior of syncing the current
+environment.
+
 ### Approving wheels by SHA-256 (`--approved-wheels`)
 
 For deployments that approve artifacts by the SHA-256 digest of the exact
